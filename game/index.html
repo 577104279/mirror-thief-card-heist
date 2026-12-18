@@ -1,0 +1,958 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mirror Thief: Card Heist — a two-layer card stealth game</title>
+<meta name="description" content="A turn-based card stealth game: play movement, mirror, coin and veil cards to braid between the real gallery and its reflection, steal the gem and escape unseen.">
+<style>
+  html,body{margin:0;padding:0;background:#070812;height:100%;overflow:hidden;
+    font-family:Georgia,'Times New Roman',serif;color:#e8e2d0}
+  #wrap{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;
+    background:radial-gradient(1200px 700px at 50% 30%,#171733 0%,#070812 70%)}
+  canvas{border:2px solid #8a6d2f;border-radius:10px;box-shadow:0 24px 70px rgba(0,0,0,.75),0 0 0 6px #0d0d22;
+    max-width:97vw;max-height:88vh;background:#10101f;cursor:pointer}
+  #bar{font-size:13px;letter-spacing:.04em;color:#b9b09a;text-align:center;padding:0 12px}
+  #bar b{color:#f0d48a;font-weight:normal}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="bar"><b>click a card</b>, then a highlighted tile &nbsp;·&nbsp; <b>SPACE</b> end turn (guards move) &nbsp;·&nbsp;
+  <b>1–5</b> select card &nbsp;·&nbsp; <b>R</b> restart &nbsp;·&nbsp; <b>P</b> pause &nbsp;·&nbsp; <b>M</b> mute</div>
+</div>
+<script>
+'use strict';
+/* ============================================================
+   MIRROR THIEF: CARD HEIST
+   A turn-based card stealth game in a moonlit gallery.
+   You hold a hand of heist cards and 3 energy per turn:
+     STEP / DASH   move across the board
+     MIRROR STEP   slip into the reflection layer (or back)
+     COIN TOSS     pull guards toward the click of a coin
+     VEIL          be unseen for one guard phase
+     SECOND WIND   draw a card and gain energy
+   Guards patrol the REAL layer and see in cones; cameras sweep
+   the MIRROR layer. Walls differ between layers, shadow tiles
+   hide you, laser tiles burn in the real layer only.
+   End your turn in a vision cone and the alarm rises; three
+   alarms and the gallery keeps you. Steal the gem, reach the
+   exit, clear three galleries, earn a ghost rank.
+   Canvas vector art + synthesized WebAudio. No network, no assets.
+   ============================================================ */
+const cv=document.getElementById('game'), ctx=cv.getContext('2d');
+const W=960,H=600,TAU=Math.PI*2;
+const COLS=10,ROWS=7,TILE=52,BX=24,BY=74;
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const key=(x,y)=>x+','+y;
+function mulberry(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;
+  let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;
+  return ((t^t>>>14)>>>0)/4294967296;};}
+
+/* ---------- synthesized audio ---------- */
+let AC=null,muted=false;
+function audio(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}}
+  if(AC&&AC.state==='suspended')AC.resume();return AC;}
+function tone(f,dur,type,vol,slide,delay){ if(muted||!audio())return;
+  const t0=AC.currentTime+(delay||0),o=AC.createOscillator(),g=AC.createGain();
+  o.type=type||'sine';o.frequency.setValueAtTime(f,t0);
+  if(slide)o.frequency.exponentialRampToValueAtTime(Math.max(30,slide),t0+dur);
+  g.gain.setValueAtTime(0.0001,t0);g.gain.exponentialRampToValueAtTime(vol||0.1,t0+0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+  o.connect(g).connect(AC.destination);o.start(t0);o.stop(t0+dur+0.05);}
+const sfx={
+  card(){tone(520,0.08,'triangle',0.06,760);},
+  step(){tone(180,0.07,'triangle',0.05,140);},
+  mirror(){tone(880,0.35,'sine',0.1,1760);tone(1320,0.3,'sine',0.05,2640,0.05);},
+  coin(){tone(2093,0.16,'square',0.04);tone(2637,0.26,'square',0.035,null,0.07);},
+  veil(){tone(392,0.4,'sine',0.08,294);},
+  gem(){[1046,1318,1568,2093].forEach((f,i)=>tone(f,0.35,'sine',0.09,null,i*0.09));},
+  alarm(){tone(740,0.22,'sawtooth',0.1,560);tone(740,0.22,'sawtooth',0.1,560,0.26);},
+  caught(){tone(220,0.7,'sawtooth',0.13,55);},
+  clear(){[523,659,784,1046].forEach((f,i)=>tone(f,0.4,'triangle',0.1,null,i*0.11));},
+  denied(){tone(200,0.12,'square',0.05,160);}
+};
+
+/* ---------- cards ---------- */
+const CARDS={
+  step:  {name:'STEP',       cost:1,icon:'♟',color:'#3a5a8c',kind:'move1',
+          text:'Move 1 tile.'},
+  dash:  {name:'DASH',       cost:2,icon:'»',color:'#7a4a8c',kind:'move2',
+          text:'Move up to 2 tiles.'},
+  mirror:{name:'MIRROR STEP',cost:1,icon:'◐',color:'#155e7d',kind:'mirror',
+          text:'Switch layer: real ⇄ mirror.'},
+  coin:  {name:'COIN TOSS',  cost:1,icon:'◎',color:'#8a6d2f',kind:'coin',
+          text:'Guards near the coin investigate it.'},
+  veil:  {name:'VEIL',       cost:1,icon:'☾',color:'#2e4a5e',kind:'veil',
+          text:'Unseen during the next guard phase.'},
+  wind:  {name:'SECOND WIND',cost:0,icon:'✦',color:'#2e6e4e',kind:'wind',
+          text:'Draw 1 card. Gain 1 energy.'},
+};
+/* The Warden is your opponent: his hand is face-up, and the leftmost
+   card is what he plays on the next guard phase — readable, counterable. */
+const WARDEN_CARDS={
+  sweep:   {name:'LANTERN SWEEP',icon:'☀',color:'#7a2436',
+            text:'Guards move 2 tiles this phase.'},
+  pan:     {name:'CAMERA PAN',   icon:'◎',color:'#155e7d',
+            text:'Cameras rotate twice this phase.'},
+  lockdown:{name:'LOCKDOWN',     icon:'⚿',color:'#5a4468',
+            text:'You have 2 energy next turn.'},
+  shift:   {name:'PATROL SHIFT', icon:'⇄',color:'#8a6d2f',
+            text:'Every guard reverses patrol.'},
+  spotlight:{name:'SPOTLIGHT',   icon:'✸',color:'#7a5a2e',
+            text:'Shadow tiles do not hide you this phase.'},
+};
+let wardenDeck=[], wardenHand=[], spotlightOn=false, lockdownNext=false, score=0;
+function buildWardenDeck(){
+  return shuffle(['sweep','pan','lockdown','shift','spotlight',
+                  'sweep','pan','shift','lockdown','spotlight']);
+}
+function buildDeck(){
+  const recipe=[['step',6],['dash',4],['mirror',6],['coin',3],['veil',2],['wind',3]];
+  const deck=[];
+  for(const [id,n] of recipe) for(let i=0;i<n;i++) deck.push(id);
+  return shuffle(deck);
+}
+function shuffle(a){ for(let i=a.length-1;i>0;i--){
+  const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
+
+/* ---------- levels ----------
+   P spawn · G gem · X exit · # wall (both layers) · C cover (both)
+   R wall in REAL only · M wall in MIRROR only · S shadow (hides you)
+   L laser tile (real layer only) · . floor                          */
+const LEVELS=[
+{ name:'I · The Glass Vestibule',
+  sub:'Guards see your body. They cannot see your reflection.',
+  rows:[ 'P...C....G',
+         '.##...#...',
+         '....S.....',
+         '.C..##..C.',
+         '....S.....',
+         '...#...##.',
+         '....C....X' ],
+  guards:[{path:[[2,2],[7,2]]}], cams:[] },
+{ name:'II · Hall of Two Moons',
+  sub:'Cameras sweep the reflection. Your body is invisible to them.',
+  rows:[ 'P..R...C.G',
+         '.##.M.#...',
+         '..S...S.C.',
+         '.C..##....',
+         '....M..R..',
+         '.##....##.',
+         '....C....X' ],
+  guards:[{path:[[1,4],[6,4]]},{path:[[9,2],[9,4]]}],
+  cams:[{x:5,y:1,dirs:[[0,1],[-1,0],[0,1],[1,0]]}] },
+{ name:'III · Vault of the First Mirror',
+  sub:'Every eye in the building, both layers. Take the Heart of Glass.',
+  rows:[ 'P.#..C...G',
+         '..#..##.#.',
+         '.S..R...S.',
+         '.C..##..C.',
+         '...M..L...',
+         '.##...##..',
+         '....C....X' ],
+  guards:[{path:[[1,2],[3,2]]},{path:[[7,3],[6,3]]},{path:[[3,5],[5,5]]}],
+  cams:[{x:5,y:0,dirs:[[0,1],[1,0],[0,1],[-1,0]]},
+        {x:4,y:6,dirs:[[0,-1],[-1,0],[0,-1],[1,0]]}] },
+];
+
+/* ---------- state ---------- */
+let screen='title', paused=false, levelIdx=0, level=null, grid=[];
+let player=null, guards=[], cams=[], layer='real', hasGem=false;
+let deck=[], hand=[], discard=[], energy=3, selected=-1, turn=1;
+let alarms=0, veilOn=false, banner='', bannerT=0, message='';
+let runTurns=0, runAlarms=0, cardsPlayed=0, restarts=0, shake=0, flipAnim=0;
+let particles=[], floaters=[], mouse={x:0,y:0};
+let clearStats=null, caughtReason='';
+
+function tileAt(x,y){ if(x<0||y<0||x>=COLS||y>=ROWS) return '#'; return grid[y][x]; }
+function blocksSight(x,y,l){
+  const t=tileAt(x,y);
+  if(t==='#'||t==='C') return true;
+  if(t==='R'&&l==='real') return true;
+  if(t==='M'&&l==='mirror') return true;
+  return false;
+}
+function passable(x,y,l){
+  if(x<0||y<0||x>=COLS||y>=ROWS) return false;
+  if(blocksSight(x,y,l)) return false;
+  if(cams.some(c=>c.x===x&&c.y===y)) return false;
+  return true;
+}
+function loadLevel(idx,keepRun){
+  levelIdx=idx; level=LEVELS[idx];
+  grid=level.rows.map(r=>r.split(''));
+  layer='real'; hasGem=false; alarms=0; veilOn=false; turn=1;
+  energy=3; selected=-1; particles=[]; floaters=[];
+  deck=buildDeck(); discard=[]; hand=[];
+  wardenDeck=buildWardenDeck(); wardenHand=[wardenDeck.pop(),wardenDeck.pop(),wardenDeck.pop()];
+  spotlightOn=false; lockdownNext=false;
+  for(let i=0;i<5;i++) hand.push(deck.pop());
+  let spawn=[0,0];
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++)
+    if(grid[y][x]==='P') spawn=[x,y];
+  player={x:spawn[0],y:spawn[1],rx:spawn[0],ry:spawn[1],ang:0};
+  guards=level.guards.map(g=>({x:g.path[0][0],y:g.path[0][1],rx:g.path[0][0],ry:g.path[0][1],
+    path:g.path,dir:1,face:[Math.sign(g.path[1][0]-g.path[0][0])||1,
+    Math.sign(g.path[1][1]-g.path[0][1])],distracted:false,alert:0}));
+  cams=level.cams.map((c,i)=>({x:c.x,y:c.y,dirs:c.dirs,di:i% c.dirs.length,alert:0}));
+  banner=level.name; bannerT=3.4;
+  message='Steal the gem ◆, then reach the exit.';
+  if(!keepRun){ runTurns=0; runAlarms=0; cardsPlayed=0; restarts=0; score=0; }
+  screen='play'; paused=false;
+}
+function gemPos(){ for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)
+  if(grid[y][x]==='G') return [x,y]; return [-1,-1]; }
+function exitPos(){ for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)
+  if(grid[y][x]==='X') return [x,y]; return [-1,-1]; }
+function burst(tx,ty,color,n){
+  const cx=BX+tx*TILE+TILE/2, cy=BY+ty*TILE+TILE/2;
+  for(let i=0;i<(n||18);i++){ const a=Math.random()*TAU,s=30+Math.random()*90;
+    particles.push({x:cx,y:cy,vx:Math.cos(a)*s,vy:Math.sin(a)*s,
+      life:0.5+Math.random()*0.6,max:1.1,color,size:1.5+Math.random()*2.5}); }
+}
+function floater(tx,ty,text,color){
+  floaters.push({x:BX+tx*TILE+TILE/2,y:BY+ty*TILE+6,text,
+    color:color||'#f0d48a',life:1.7});
+}
+
+/* ---------- vision ----------
+   Cone: 3 tiles deep, widening by one tile each step, clipped by
+   walls and cover in the sensor's layer.                        */
+function visionTiles(sx,sy,face,l){
+  const seen=new Set(), [fx,fy]=face, px=-fy, py=fx;
+  for(let d=1;d<=3;d++){
+    for(let o=-d+1;o<=d-1;o++){
+      const x=sx+fx*d+px*o, y=sy+fy*d+py*o;
+      if(x<0||y<0||x>=COLS||y>=ROWS) continue;
+      // line of sight: sample the segment, stop at blocking tiles
+      let clear=true;
+      const steps=Math.max(Math.abs(x-sx),Math.abs(y-sy))*3;
+      for(let s=1;s<steps;s++){
+        const ix=Math.round(sx+(x-sx)*s/steps), iy=Math.round(sy+(y-sy)*s/steps);
+        if((ix!==x||iy!==y)&&blocksSight(ix,iy,l)){ clear=false; break; }
+      }
+      if(clear) seen.add(key(x,y));
+    }
+  }
+  seen.add(key(sx,sy));
+  return seen;
+}
+function dangerNow(){
+  // would ending the turn here (before guards move) be seen?
+  if(veilOn||(tileAt(player.x,player.y)==='S'&&!spotlightOn)) return null;
+  if(layer==='real') for(const g of guards)
+    if(visionTiles(g.x,g.y,g.face,'real').has(key(player.x,player.y))) return 'guard';
+  if(layer==='mirror') for(const c of cams)
+    if(visionTiles(c.x,c.y,c.dirs[c.di],'mirror').has(key(player.x,player.y))) return 'camera';
+  return null;
+}
+
+/* ---------- cards in hand ---------- */
+function targetsFor(cardId){
+  const out=[];
+  if(cardId==='step'||cardId==='dash'){
+    const maxD=cardId==='step'?1:2;
+    // BFS so DASH cannot jump through walls
+    const seen=new Map([[key(player.x,player.y),0]]), q=[[player.x,player.y,0]];
+    while(q.length){ const [x,y,d]=q.shift();
+      if(d===maxD) continue;
+      for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx=x+dx,ny=y+dy;
+        if(!passable(nx,ny,layer)||seen.has(key(nx,ny))) continue;
+        if(guards.some(g=>g.x===nx&&g.y===ny)&&layer==='real') continue;
+        seen.set(key(nx,ny),d+1); q.push([nx,ny,d+1]); out.push([nx,ny]);
+      } }
+  } else if(cardId==='coin'){
+    for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++)
+      if(Math.abs(x-player.x)+Math.abs(y-player.y)<=3&&passable(x,y,'real'))
+        out.push([x,y]);
+  }
+  return out;
+}
+function drawCards(n){
+  for(let i=0;i<n;i++){
+    if(!deck.length){ deck=shuffle(discard); discard=[]; }
+    if(deck.length&&hand.length<7) hand.push(deck.pop());
+  }
+}
+function spendCard(idx){
+  const id=hand[idx];
+  energy-=CARDS[id].cost; cardsPlayed++;
+  hand.splice(idx,1); discard.push(id); selected=-1;
+  return id;
+}
+function afterPlayerAction(){
+  const t=tileAt(player.x,player.y);
+  if(t==='L'&&layer==='real'){
+    alarms++; runAlarms++; shake=7; sfx.alarm();
+    floater(player.x,player.y,'LASER! ALARM '+alarms+'/3','#ff8896');
+    if(alarms>=3) return caught('The laser grid wrote your name in light.');
+  }
+  if(!hasGem&&t==='G'){
+    hasGem=true; score+=300; sfx.gem(); burst(player.x,player.y,'#8ff5d2',30);
+    floater(player.x,player.y,'GEM STOLEN ◆','#8ff5d2');
+    message='Gem stolen. Reach the exit — mind the cones.';
+    banner='Now reach the exit'; bannerT=2;
+  }
+  if(hasGem&&t==='X'){
+    score+=200; clearStats={turns:turn,alarms};
+    screen='clear'; sfx.clear(); burst(player.x,player.y,'#f0d48a',36);
+  }
+}
+function caught(reason){
+  screen='caught'; caughtReason=reason; shake=9; sfx.caught();
+  burst(player.x,player.y,'#ff6b6b',30);
+}
+function playCard(idx,tx,ty){
+  const id=hand[idx], card=CARDS[id];
+  if(card.cost>energy){ message='Not enough energy for '+card.name+'.'; sfx.denied(); return; }
+  if(card.kind==='move1'||card.kind==='move2'||card.kind==='coin'){
+    const ok=targetsFor(id).some(([x,y])=>x===tx&&y===ty);
+    if(!ok) return;
+    spendCard(idx);
+    if(card.kind==='coin'){
+      sfx.coin(); burst(tx,ty,'#f0d48a',10);
+      let pulled=0;
+      for(const g of guards){
+        if(Math.abs(g.x-tx)+Math.abs(g.y-ty)<=3){
+          g.distracted=true; g.alert=1; pulled++;
+          // step toward the coin if the way is open
+          const dx=Math.sign(tx-g.x), dy=Math.sign(ty-g.y);
+          if(dx&&passable(g.x+dx,g.y,'real')){ g.x+=dx; g.face=[dx,0]; }
+          else if(dy&&passable(g.x,g.y+dy,'real')){ g.y+=dy; g.face=[0,dy]; }
+          else g.face=[dx||g.face[0],dy||g.face[1]];
+        }
+      }
+      message=pulled?'Coin click — '+pulled+' guard'+(pulled>1?'s':'')+' investigating.'
+                    :'The coin clicks. No guard heard it.';
+      floater(tx,ty,'♪','#f0d48a');
+    } else {
+      player.ang=Math.atan2(ty-player.y,tx-player.x);
+      player.x=tx; player.y=ty; sfx.step();
+      message=card.name+' — '+(dangerNow()?'careful: a cone covers this tile!'
+                                          :'the shadows approve.');
+    }
+    afterPlayerAction(); return;
+  }
+  if(card.kind==='mirror'){
+    const next=layer==='real'?'mirror':'real';
+    if(!passable(player.x,player.y,next)){
+      message='Blocked on the other side — move first.'; sfx.denied(); return;
+    }
+    spendCard(idx); layer=next; flipAnim=1; sfx.mirror();
+    burst(player.x,player.y,next==='mirror'?'#7fe7ff':'#f0d48a',20);
+    message=next==='mirror'?'In the reflection: guards are blind, cameras are not.'
+                           :'Back in the real gallery: cameras are blind, guards are not.';
+    afterPlayerAction(); return;
+  }
+  if(card.kind==='veil'){
+    spendCard(idx); veilOn=true; sfx.veil();
+    message='Veiled. The next guard phase cannot see you.';
+    return;
+  }
+  if(card.kind==='wind'){
+    spendCard(idx); energy+=1; drawCards(1); sfx.card();
+    message='Second wind: +1 energy, drew a card.';
+    return;
+  }
+}
+function endTurn(){
+  if(screen!=='play'||paused) return;
+  selected=-1; runTurns++; score=Math.max(0,score-5);
+  // the Warden plays his leftmost card, face-up and telegraphed
+  const wcard=wardenHand.shift();
+  if(!wardenDeck.length) wardenDeck=buildWardenDeck();
+  wardenHand.push(wardenDeck.pop());
+  let guardSteps=1, camSteps=1;
+  spotlightOn=false;
+  if(wcard==='sweep') guardSteps=2;
+  if(wcard==='pan') camSteps=2;
+  if(wcard==='lockdown') lockdownNext=true;
+  if(wcard==='shift') for(const g of guards) g.dir*=-1;
+  if(wcard==='spotlight') spotlightOn=true;
+  message='The Warden plays '+WARDEN_CARDS[wcard].name+'.';
+  // guard phase
+  for(const g of guards){
+    g.alert=Math.max(0,g.alert-0.5);
+    if(g.distracted){ g.distracted=false; continue; }
+    for(let stepI=0;stepI<guardSteps;stepI++){
+    const [ax,ay]=g.path[0], [bx,by]=g.path[1];
+    let nx=g.x+Math.sign(bx-ax)*g.dir, ny=g.y+Math.sign(by-ay)*g.dir;
+    if((g.dir>0&&g.x===bx&&g.y===by)||(g.dir<0&&g.x===ax&&g.y===ay)){
+      g.dir*=-1; nx=g.x+Math.sign(bx-ax)*g.dir; ny=g.y+Math.sign(by-ay)*g.dir;
+    }
+    if(passable(nx,ny,'real')){
+      g.face=[Math.sign(nx-g.x)||g.face[0],Math.sign(ny-g.y)||g.face[1]];
+      if(nx!==g.x) g.face=[Math.sign(nx-g.x),0];
+      if(ny!==g.y) g.face=[0,Math.sign(ny-g.y)];
+      g.x=nx; g.y=ny;
+    } else g.dir*=-1;
+    }
+  }
+  for(const c of cams){ c.di=(c.di+camSteps)%c.dirs.length; c.alert=Math.max(0,c.alert-0.5); }
+  // detection
+  const seen=dangerNow();
+  if(seen){
+    alarms++; runAlarms++; score=Math.max(0,score-100); shake=8; sfx.alarm();
+    floater(player.x,player.y,'SEEN! ALARM '+alarms+'/3','#ff8896');
+    message=seen==='guard'?'A guard caught your body in his lantern cone.'
+                          :'A camera caught your reflection.';
+    if(alarms>=3){ caught(message+' Three alarms — the doors seal shut.'); return; }
+  } else if(!message.startsWith('Coin')&&!message.startsWith('Veiled')&&!message.startsWith('The Warden'))
+    message=hasGem?'Almost out. Watch the cones.':'Steal the gem ◆, then reach the exit.';
+  veilOn=false; spotlightOn=false;
+  turn++; energy=lockdownNext?2:3; lockdownNext=false; drawCards(5-hand.length>0?5-hand.length:0);
+  sfx.card();
+}
+function advance(){
+  if(levelIdx+1<LEVELS.length) loadLevel(levelIdx+1,true);
+  else { screen='win'; sfx.clear(); }
+}
+function rank(){
+  const score=runTurns+runAlarms*8+restarts*10;
+  if(score<=34) return ['S','A ghost in both worlds.'];
+  if(score<=46) return ['A','The mirrors barely remember you.'];
+  if(score<=60) return ['B','Seen, perhaps. Caught, never.'];
+  return ['C','Loud for a reflection — but out, and rich.'];
+}
+
+/* ---------- input ---------- */
+function cardRect(i){
+  const n=Math.max(hand.length,1), cw=118, gap=10;
+  const total=n*cw+(n-1)*gap, x0=(W-total)/2;
+  return {x:x0+i*(cw+gap),y:456,w:cw,h:128};
+}
+const END_TURN={x:760,y:392,w:172,h:44};
+function canvasPos(e){ const b=cv.getBoundingClientRect();
+  return {x:(e.clientX-b.left)*W/b.width,y:(e.clientY-b.top)*H/b.height}; }
+cv.addEventListener('mousemove',e=>{ const p=canvasPos(e); mouse.x=p.x; mouse.y=p.y; });
+cv.addEventListener('mousedown',e=>{
+  audio(); const p=canvasPos(e);
+  if(screen==='title'){ loadLevel(0); return; }
+  if(screen==='caught'){ restarts++; loadLevel(levelIdx,true); return; }
+  if(screen==='clear'){ advance(); return; }
+  if(screen==='win'){ loadLevel(0); return; }
+  if(screen!=='play'||paused) return;
+  if(p.x>END_TURN.x&&p.x<END_TURN.x+END_TURN.w&&p.y>END_TURN.y&&p.y<END_TURN.y+END_TURN.h){
+    endTurn(); return; }
+  for(let i=0;i<hand.length;i++){
+    const r=cardRect(i);
+    if(p.x>r.x&&p.x<r.x+r.w&&p.y>r.y-14&&p.y<r.y+r.h){
+      const card=CARDS[hand[i]];
+      if(selected===i){ selected=-1; return; }
+      if(card.cost>energy){ message='Not enough energy for '+card.name+'.'; sfx.denied(); return; }
+      if(card.kind==='mirror'||card.kind==='veil'||card.kind==='wind'){ playCard(i); return; }
+      selected=i; sfx.card(); return;
+    }
+  }
+  const tx=Math.floor((p.x-BX)/TILE), ty=Math.floor((p.y-BY)/TILE);
+  if(selected>=0&&tx>=0&&ty>=0&&tx<COLS&&ty<ROWS) playCard(selected,tx,ty);
+});
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(k===' ') e.preventDefault();
+  if(k==='m'){ muted=!muted; return; }
+  audio();
+  if(screen==='title'&&(k==='enter'||k===' ')){ loadLevel(0); return; }
+  if(screen==='caught'&&(k==='r'||k==='enter')){ restarts++; loadLevel(levelIdx,true); return; }
+  if(screen==='clear'&&(k==='enter'||k===' ')){ advance(); return; }
+  if(screen==='win'&&k==='enter'){ loadLevel(0); return; }
+  if(screen!=='play') return;
+  if(k==='p'||k==='escape'){ paused=!paused; return; }
+  if(paused) return;
+  if(k==='r'){ restarts++; loadLevel(levelIdx,true); return; }
+  if(k===' '||k==='enter'){ endTurn(); return; }
+  const n=parseInt(k,10);
+  if(n>=1&&n<=hand.length){
+    const i=n-1, card=CARDS[hand[i]];
+    if(card.kind==='mirror'||card.kind==='veil'||card.kind==='wind') playCard(i);
+    else selected=(selected===i?-1:i);
+  }
+});
+
+/* ---------- drawing ---------- */
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); }
+function tileCenter(x,y){ return [BX+x*TILE+TILE/2,BY+y*TILE+TILE/2]; }
+function drawBoard(t){
+  const mirror=layer==='mirror';
+  const g=ctx.createLinearGradient(0,0,W,H);
+  if(mirror){ g.addColorStop(0,'#0b2436'); g.addColorStop(1,'#1a1440'); }
+  else { g.addColorStop(0,'#241a2e'); g.addColorStop(1,'#1c1426'); }
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // vision cones first (under furniture, over floor)
+  const coneLayerTiles=[];
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+    const px=BX+x*TILE, py=BY+y*TILE, tile=grid[y][x];
+    ctx.fillStyle=((x+y)%2===0)
+      ?(mirror?'rgba(140,220,255,0.07)':'rgba(255,230,180,0.055)')
+      :(mirror?'rgba(0,0,20,0.16)':'rgba(0,0,0,0.18)');
+    ctx.fillRect(px,py,TILE,TILE);
+    if(tile==='S'){
+      const sg=ctx.createRadialGradient(px+TILE/2,py+TILE/2,4,px+TILE/2,py+TILE/2,TILE*0.72);
+      sg.addColorStop(0,'rgba(2,2,16,0.78)'); sg.addColorStop(1,'rgba(2,2,16,0.25)');
+      ctx.fillStyle=sg; ctx.fillRect(px,py,TILE,TILE);
+      ctx.fillStyle='rgba(200,210,255,0.75)'; ctx.font='15px Georgia'; ctx.textAlign='center';
+      ctx.fillText('☾',px+TILE/2,py+TILE/2+5);
+    }
+    if(tile==='L'){
+      ctx.fillStyle=mirror?'rgba(255,120,150,0.10)':'rgba(255,60,90,0.20)';
+      ctx.fillRect(px,py,TILE,TILE);
+      ctx.strokeStyle=mirror?'rgba(255,120,150,0.4)':'#ff4466'; ctx.lineWidth=2;
+      if(mirror) ctx.setLineDash([3,5]);
+      ctx.beginPath(); ctx.moveTo(px+4,py+TILE/2); ctx.lineTo(px+TILE-4,py+TILE/2); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle='#ffd0da'; ctx.font='bold 10px Georgia'; ctx.textAlign='center';
+      ctx.fillText('LASER',px+TILE/2,py+13);
+    }
+  }
+  for(const gd of guards){
+    const seen=visionTiles(gd.x,gd.y,gd.face,'real');
+    for(const k of seen){ const [x,y]=k.split(',').map(Number);
+      ctx.fillStyle=layer==='real'?'rgba(255,205,90,0.30)':'rgba(255,205,90,0.10)';
+      ctx.fillRect(BX+x*TILE+1,BY+y*TILE+1,TILE-2,TILE-2); }
+  }
+  for(const c of cams){
+    const seen=visionTiles(c.x,c.y,c.dirs[c.di],'mirror');
+    for(const k of seen){ const [x,y]=k.split(',').map(Number);
+      ctx.fillStyle=layer==='mirror'?'rgba(255,90,110,0.30)':'rgba(110,220,255,0.12)';
+      ctx.fillRect(BX+x*TILE+1,BY+y*TILE+1,TILE-2,TILE-2); }
+  }
+  // furniture
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+    const tile=grid[y][x], px=BX+x*TILE, py=BY+y*TILE;
+    const here=(tile==='#'||tile==='C')||(tile==='R'&&layer==='real')||(tile==='M'&&layer==='mirror');
+    if(tile==='#'||tile==='C'||tile==='R'||tile==='M'){
+      if(!here){ // ghost of the other layer
+        ctx.setLineDash([5,5]);
+        ctx.strokeStyle=tile==='M'?'rgba(127,231,255,0.6)':'rgba(240,212,138,0.6)';
+        ctx.lineWidth=1.6; rr(px+4,py+4,TILE-8,TILE-8,5); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle=tile==='M'?'rgba(127,231,255,0.5)':'rgba(240,212,138,0.5)';
+        ctx.font='11px Georgia'; ctx.textAlign='center';
+        ctx.fillText(tile==='M'?'mirror wall':'real wall',px+TILE/2,py+TILE/2+4);
+        continue;
+      }
+      ctx.save(); ctx.shadowColor='rgba(0,0,0,0.5)'; ctx.shadowBlur=7; ctx.shadowOffsetY=3;
+      if(tile==='C'){
+        ctx.fillStyle=mirror?'#14405e':'#3d2c1e'; rr(px+3,py+6,TILE-6,TILE-12,5); ctx.fill();
+        ctx.shadowBlur=0;
+        ctx.fillStyle=mirror?'rgba(150,230,255,0.32)':'rgba(190,225,240,0.30)';
+        rr(px+8,py+11,TILE-16,TILE-22,4); ctx.fill();
+        ctx.strokeStyle=mirror?'#7fe7ff':'#c9a24d'; ctx.lineWidth=1.5;
+        rr(px+8,py+11,TILE-16,TILE-22,4); ctx.stroke();
+        ctx.fillStyle='#ffe9a8'; ctx.beginPath();
+        ctx.arc(px+TILE/2,py+TILE/2,4,0,TAU); ctx.fill();
+      } else {
+        const wg=ctx.createLinearGradient(px,py,px+TILE,py+TILE);
+        if(mirror){ wg.addColorStop(0,'#2b5a7d'); wg.addColorStop(1,'#173a56'); }
+        else { wg.addColorStop(0,'#5a4468'); wg.addColorStop(1,'#3a2b47'); }
+        ctx.fillStyle=wg; rr(px+2,py+2,TILE-4,TILE-4,4); ctx.fill();
+        ctx.shadowBlur=0;
+        ctx.strokeStyle=mirror?'#7fe7ff':'#c9a24d'; ctx.lineWidth=1.8;
+        rr(px+5,py+5,TILE-10,TILE-10,3); ctx.stroke();
+        ctx.fillStyle=mirror?'rgba(190,245,255,0.45)':'rgba(160,210,235,0.38)';
+        ctx.fillRect(px+TILE/2-7,py+10,14,TILE-20);   // mirror set into the wall
+      }
+      ctx.restore();
+    }
+  }
+  ctx.strokeStyle=mirror?'#3f7ea6':'#8a6d2f'; ctx.lineWidth=4;
+  ctx.strokeRect(BX-4,BY-4,COLS*TILE+8,ROWS*TILE+8);
+  // gem & exit
+  const [gx,gy]=gemPos(), [ex,ey]=exitPos();
+  if(!hasGem){
+    const [cx,cy]=tileCenter(gx,gy), bob=Math.sin(t*2.6)*2.5;
+    const gg=ctx.createRadialGradient(cx,cy+bob,2,cx,cy+bob,40);
+    gg.addColorStop(0,'rgba(143,245,210,0.55)'); gg.addColorStop(1,'rgba(143,245,210,0)');
+    ctx.fillStyle=gg; ctx.beginPath(); ctx.arc(cx,cy+bob,40,0,TAU); ctx.fill();
+    ctx.save(); ctx.translate(cx,cy+bob);
+    ctx.fillStyle='#8ff5d2'; ctx.beginPath();
+    ctx.moveTo(0,-15); ctx.lineTo(11,-3); ctx.lineTo(0,16); ctx.lineTo(-11,-3);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.85)'; ctx.beginPath();
+    ctx.moveTo(0,-15); ctx.lineTo(11,-3); ctx.lineTo(-11,-3); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle='#d8fff0'; ctx.font='bold 10px Georgia'; ctx.textAlign='center';
+    ctx.fillText('GEM',cx,cy+24);
+  }
+  { const [cx,cy]=tileCenter(ex,ey);
+    ctx.save(); ctx.translate(cx,cy);
+    ctx.shadowColor=hasGem?'#f0d48a':'transparent'; ctx.shadowBlur=hasGem?16:0;
+    ctx.fillStyle=hasGem?'#6a5320':'#2a2a40'; rr(-18,-23,36,46,7); ctx.fill();
+    ctx.shadowBlur=0;
+    ctx.strokeStyle=hasGem?'#f0d48a':'#5a5a74'; ctx.lineWidth=2.2; rr(-18,-23,36,46,7); ctx.stroke();
+    ctx.fillStyle=hasGem?'#ffe9a8':'#8a8aa4';
+    ctx.beginPath(); ctx.arc(10,0,3.2,0,TAU); ctx.fill();
+    ctx.font='bold 10px Georgia'; ctx.textAlign='center';
+    ctx.fillStyle=hasGem?'#ffe9a8':'#9a9ab4'; ctx.fillText('EXIT',0,-28);
+    ctx.restore(); }
+  // selected-card targets
+  if(selected>=0&&screen==='play'){
+    for(const [x,y] of targetsFor(hand[selected])){
+      const px=BX+x*TILE, py=BY+y*TILE;
+      ctx.strokeStyle='rgba(127,231,255,'+(0.65+Math.sin(t*6)*0.3)+')'; ctx.lineWidth=2.4;
+      rr(px+3,py+3,TILE-6,TILE-6,7); ctx.stroke();
+      ctx.fillStyle='rgba(127,231,255,0.14)'; rr(px+3,py+3,TILE-6,TILE-6,7); ctx.fill();
+    }
+  }
+  for(const c of cams) drawCam(c,t);
+  for(const gd of guards) drawGuard(gd,t);
+  drawPlayer(t);
+  for(const p of particles){
+    ctx.globalAlpha=clamp(p.life/p.max,0,1); ctx.fillStyle=p.color;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.size,0,TAU); ctx.fill(); }
+  ctx.globalAlpha=1;
+  for(const f of floaters){
+    ctx.globalAlpha=clamp(f.life,0,1); ctx.fillStyle=f.color;
+    ctx.font='bold 13px Georgia'; ctx.textAlign='center'; ctx.fillText(f.text,f.x,f.y); }
+  ctx.globalAlpha=1;
+  if(flipAnim>0){
+    const fg=ctx.createLinearGradient(0,0,W,H);
+    fg.addColorStop(clamp(0.5-flipAnim*0.5,0,1),'rgba(160,235,255,0)');
+    fg.addColorStop(0.5,'rgba(190,245,255,'+(0.32*flipAnim)+')');
+    fg.addColorStop(clamp(0.5+flipAnim*0.5,0,1),'rgba(160,235,255,0)');
+    ctx.fillStyle=fg; ctx.fillRect(0,0,W,H);
+  }
+}
+function drawGuard(g,t){
+  g.rx+=(g.x-g.rx)*0.16; g.ry+=(g.y-g.ry)*0.16;
+  const [cx,cy]=tileCenter(g.rx,g.ry), ghost=layer==='mirror';
+  ctx.save(); ctx.translate(cx,cy); ctx.globalAlpha=ghost?0.42:1;
+  ctx.fillStyle='rgba(0,0,0,0.4)';
+  ctx.beginPath(); ctx.ellipse(0,15,14,5,0,0,TAU); ctx.fill();
+  ctx.rotate(Math.atan2(g.face[1],g.face[0]));
+  ctx.fillStyle=ghost?'#33506e':'#7a2436';
+  ctx.beginPath(); ctx.arc(0,0,15,0,TAU); ctx.fill();
+  ctx.strokeStyle=ghost?'#7fe7ff':'#c9a24d'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle=ghost?'#bfeaff':'#e8c39a';
+  ctx.beginPath(); ctx.arc(3,0,8,0,TAU); ctx.fill();
+  ctx.fillStyle=ghost?'#1d3a56':'#3a1220';
+  ctx.beginPath(); ctx.arc(1,0,8.6,Math.PI*0.55,Math.PI*1.45); ctx.fill();
+  ctx.fillRect(6,-8.6,8,3.6);
+  ctx.fillStyle='#1c1c2c'; ctx.fillRect(13,8,7,9);
+  ctx.fillStyle='#ffd97a'; ctx.fillRect(15,10.5,3.4,4.4);
+  ctx.restore();
+  if(g.distracted){ ctx.fillStyle='#ffd97a'; ctx.font='bold 16px Georgia';
+    ctx.textAlign='center'; ctx.fillText('?',cx,cy-22); }
+}
+function drawCam(c,t){
+  const [cx,cy]=tileCenter(c.x,c.y), ghost=layer==='real';
+  ctx.save(); ctx.translate(cx,cy); ctx.globalAlpha=ghost?0.38:1;
+  ctx.fillStyle='#1c1c30'; ctx.beginPath(); ctx.arc(0,0,12,0,TAU); ctx.fill();
+  ctx.strokeStyle=ghost?'#8a8aa4':'#7fe7ff'; ctx.lineWidth=2; ctx.stroke();
+  const d=c.dirs[c.di]; ctx.rotate(Math.atan2(d[1],d[0]));
+  ctx.fillStyle='#2c2c48'; rr(2,-6,20,12,4); ctx.fill();
+  ctx.strokeStyle=ghost?'#8a8aa4':'#7fe7ff'; ctx.lineWidth=1.4; rr(2,-6,20,12,4); ctx.stroke();
+  ctx.fillStyle=ghost?'#8a8aa4':'#ff5566';
+  ctx.beginPath(); ctx.arc(19,0,3.6,0,TAU); ctx.fill();
+  ctx.restore();
+}
+function drawPlayer(t){
+  player.rx+=(player.x-player.rx)*0.2; player.ry+=(player.y-player.ry)*0.2;
+  const [cx,cy]=tileCenter(player.rx,player.ry), mirror=layer==='mirror';
+  ctx.save(); ctx.translate(cx,cy);
+  if(veilOn) ctx.globalAlpha=0.45;
+  ctx.fillStyle='rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.ellipse(0,15,13,4.6,0,0,TAU); ctx.fill();
+  ctx.rotate(player.ang);
+  ctx.fillStyle=mirror?'#155e7d':'#23233f';
+  ctx.beginPath(); ctx.moveTo(16,0);
+  ctx.quadraticCurveTo(2,-16,-15,-10+Math.sin(t*5)*1.6);
+  ctx.quadraticCurveTo(-20,0,-15,10-Math.sin(t*5)*1.6);
+  ctx.quadraticCurveTo(2,16,16,0); ctx.fill();
+  ctx.strokeStyle=mirror?'#7fe7ff':'#c9a24d'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle=mirror?'#dff6ff':'#e8c39a';
+  ctx.beginPath(); ctx.arc(5,0,7.4,0,TAU); ctx.fill();
+  ctx.fillStyle=mirror?'#0d3a52':'#14142a';
+  ctx.beginPath(); ctx.arc(3,0,8.8,Math.PI*0.5,Math.PI*1.5); ctx.fill();
+  ctx.fillStyle='#101020'; ctx.fillRect(7,-4.8,4.8,9.6);
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(10,-2.5,1.3,0,TAU); ctx.arc(10,2.5,1.3,0,TAU); ctx.fill();
+  if(hasGem){ ctx.fillStyle='#8ff5d2'; ctx.beginPath();
+    ctx.moveTo(-6,-5); ctx.lineTo(-1,0); ctx.lineTo(-6,6); ctx.lineTo(-11,0);
+    ctx.closePath(); ctx.fill(); }
+  ctx.restore();
+  ctx.strokeStyle=mirror?'rgba(127,231,255,0.9)':'rgba(240,212,138,0.9)';
+  ctx.lineWidth=1.8; ctx.setLineDash([4,4]); ctx.lineDashOffset=-t*16;
+  ctx.beginPath(); ctx.arc(cx,cy,20,0,TAU); ctx.stroke(); ctx.setLineDash([]);
+  if(dangerNow()&&screen==='play'){
+    ctx.fillStyle='#ff5566'; ctx.font='bold 20px Georgia'; ctx.textAlign='center';
+    ctx.fillText('!',cx,cy-26-Math.sin(t*7)*2);
+  }
+}
+
+function wrapText(text,x,y,maxW,lineH){
+  const words=text.split(' '); let line='', yy=y;
+  for(const w of words){
+    if(ctx.measureText(line+w).width>maxW&&line){ ctx.fillText(line,x,yy); line=''; yy+=lineH; }
+    line+=w+' ';
+  }
+  if(line) ctx.fillText(line,x,yy);
+  return yy;
+}
+function drawPanel(t){
+  const mirror=layer==='mirror';
+  // header
+  ctx.fillStyle='rgba(8,8,20,0.85)'; ctx.fillRect(0,0,W,58);
+  ctx.strokeStyle='rgba(201,162,77,0.5)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(0,58); ctx.lineTo(W,58); ctx.stroke();
+  ctx.textAlign='left'; ctx.fillStyle='#ffe9a8'; ctx.font='bold 19px Georgia';
+  ctx.fillText('MIRROR THIEF: CARD HEIST',18,26);
+  ctx.font='12px Georgia'; ctx.fillStyle='#b9b09a';
+  ctx.fillText(level.name+'   ·   Turn '+turn,18,47);
+  // layer badge
+  ctx.save(); ctx.translate(430,29);
+  ctx.fillStyle=mirror?'rgba(21,94,125,0.95)':'rgba(90,68,104,0.95)';
+  rr(-92,-18,184,36,18); ctx.fill();
+  ctx.strokeStyle=mirror?'#7fe7ff':'#f0d48a'; ctx.lineWidth=1.6; rr(-92,-18,184,36,18); ctx.stroke();
+  ctx.fillStyle=mirror?'#dff6ff':'#ffe9a8'; ctx.font='bold 14px Georgia'; ctx.textAlign='center';
+  ctx.fillText(mirror?'◐  MIRROR LAYER':'●  REAL LAYER',0,5);
+  ctx.restore();
+  ctx.font='11px Georgia'; ctx.fillStyle='#9a927c'; ctx.textAlign='center';
+  ctx.fillText(mirror?'cameras see you · guards cannot':'guards see you · cameras cannot',430,52);
+  // score / life / energy
+  ctx.textAlign='right'; ctx.font='bold 16px Georgia'; ctx.fillStyle='#8ff5d2';
+  ctx.fillText('SCORE '+score,W-18,26);
+  ctx.font='14px Georgia';
+  ctx.fillStyle='#ff8896';
+  ctx.fillText('♥'.repeat(Math.max(0,3-alarms))+'♡'.repeat(Math.min(3,alarms))+
+    '  alarms '+alarms+'/3',W-250,26);
+  ctx.fillStyle='#ffd97a';
+  ctx.fillText('energy '+'◆'.repeat(energy)+'◇'.repeat(Math.max(0,3-energy)),W-18,47);
+  ctx.fillStyle=hasGem?'#8ff5d2':'#e8e2d0'; ctx.font='bold 12px Georgia';
+  ctx.fillText(hasGem?'◆ GEM STOLEN — REACH THE EXIT':'◇ STEAL THE GEM, THEN EXIT',W-250,47);
+
+  /* side panel: the Warden (opponent) and his face-up hand */
+  const px=560, pw=W-px-18;
+  ctx.fillStyle='rgba(10,10,26,0.88)'; rr(px,74,pw,362,14); ctx.fill();
+  ctx.strokeStyle='rgba(201,162,77,0.55)'; ctx.lineWidth=1.4; rr(px,74,pw,362,14); ctx.stroke();
+  // warden portrait
+  ctx.save(); ctx.translate(px+40,116);
+  ctx.fillStyle='#7a2436'; ctx.beginPath(); ctx.arc(0,0,26,0,TAU); ctx.fill();
+  ctx.strokeStyle='#c9a24d'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#e8c39a'; ctx.beginPath(); ctx.arc(0,-3,14,0,TAU); ctx.fill();
+  ctx.fillStyle='#3a1220'; ctx.beginPath(); ctx.arc(0,-8,15,Math.PI,TAU); ctx.fill();
+  ctx.fillRect(-16,-10,32,5);
+  ctx.fillStyle='#1c1c2c'; ctx.fillRect(-9,-4,18,5);       // stern brow / mask
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(-4.5,-1.5,1.6,0,TAU); ctx.arc(4.5,-1.5,1.6,0,TAU); ctx.fill();
+  ctx.strokeStyle='#7a2436'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(0,9,6,Math.PI*1.15,Math.PI*1.85); ctx.stroke();
+  ctx.restore();
+  ctx.textAlign='left'; ctx.fillStyle='#ffe9a8'; ctx.font='bold 17px Georgia';
+  ctx.fillText('THE WARDEN',px+78,108);
+  ctx.font='italic 12px Georgia'; ctx.fillStyle='#b9b09a';
+  ctx.fillText('your opponent — his hand is face-up.',px+78,127);
+  ctx.fillText('He plays the leftmost card each guard phase.',px+78,143);
+  // warden hand
+  wardenHand.forEach((id,i)=>{
+    const c=WARDEN_CARDS[id], cx=px+16+i*122, cy=158, cw=112, ch=118;
+    ctx.save();
+    if(i===0){ ctx.shadowColor='#ff5566'; ctx.shadowBlur=14; }
+    ctx.fillStyle='#17172e'; rr(cx,cy,cw,ch,10); ctx.fill();
+    ctx.shadowBlur=0;
+    ctx.strokeStyle=i===0?'#ff5566':'rgba(201,162,77,0.6)';
+    ctx.lineWidth=i===0?2.4:1.4; rr(cx,cy,cw,ch,10); ctx.stroke();
+    ctx.fillStyle=c.color; rr(cx,cy,cw,30,10); ctx.fill();
+    ctx.fillRect(cx,cy+20,cw,10);
+    ctx.fillStyle='#fff'; ctx.font='bold 10.5px Georgia'; ctx.textAlign='center';
+    ctx.fillText(c.name,cx+cw/2,cy+19);
+    ctx.font='30px Georgia'; ctx.fillStyle='#ffe9a8';
+    ctx.fillText(c.icon,cx+cw/2,cy+62);
+    ctx.font='10.5px Georgia'; ctx.fillStyle='#cfc7ae';
+    wrapText(c.text,cx+cw/2,cy+80,cw-14,13);
+    if(i===0){ ctx.fillStyle='#ff8896'; ctx.font='bold 10px Georgia';
+      ctx.fillText('▼ PLAYS NEXT',cx+cw/2,cy-6); }
+    ctx.restore();
+  });
+  // message + deck counts
+  ctx.textAlign='left'; ctx.fillStyle='#e8e2d0'; ctx.font='13.5px Georgia';
+  wrapText(message,px+18,306,pw-36,18);
+  ctx.font='12px Georgia'; ctx.fillStyle='#9a927c';
+  ctx.fillText('your deck '+deck.length+'  ·  discard '+discard.length+
+    '  ·  cards played '+cardsPlayed,px+18,352);
+  ctx.fillText('☾ shadow hides you · dashed = other layer\'s wall',px+18,372);
+  // end turn button
+  const hover=mouse.x>END_TURN.x&&mouse.x<END_TURN.x+END_TURN.w&&
+              mouse.y>END_TURN.y&&mouse.y<END_TURN.y+END_TURN.h;
+  ctx.fillStyle=hover?'#8a6d2f':'#5e4a20'; rr(END_TURN.x,END_TURN.y,END_TURN.w,END_TURN.h,12); ctx.fill();
+  ctx.strokeStyle='#f0d48a'; ctx.lineWidth=2; rr(END_TURN.x,END_TURN.y,END_TURN.w,END_TURN.h,12); ctx.stroke();
+  ctx.fillStyle='#fff3d0'; ctx.font='bold 16px Georgia'; ctx.textAlign='center';
+  ctx.fillText('END TURN ⏎',END_TURN.x+END_TURN.w/2,END_TURN.y+28);
+  ctx.font='11px Georgia'; ctx.fillStyle='#9a927c'; ctx.textAlign='left';
+  ctx.fillText('then: Warden card → guards move →',px+18,END_TURN.y+18);
+  ctx.fillText('cameras turn → cones check you',px+18,END_TURN.y+34);
+
+  if(bannerT>0){
+    ctx.save(); ctx.globalAlpha=clamp(bannerT,0,1);
+    ctx.fillStyle='rgba(8,8,20,0.78)'; rr(BX+30,BY+16,COLS*TILE-60,62,12); ctx.fill();
+    ctx.strokeStyle='rgba(201,162,77,0.7)'; ctx.lineWidth=1.4;
+    rr(BX+30,BY+16,COLS*TILE-60,62,12); ctx.stroke();
+    ctx.fillStyle='#ffe9a8'; ctx.font='bold 21px Georgia'; ctx.textAlign='center';
+    ctx.fillText(banner,BX+COLS*TILE/2,BY+43);
+    ctx.fillStyle='#cfc7ae'; ctx.font='italic 12.5px Georgia';
+    ctx.fillText(level.sub,BX+COLS*TILE/2,BY+64);
+    ctx.restore();
+  }
+}
+function drawHand(t){
+  ctx.textAlign='left'; ctx.fillStyle='#9a927c'; ctx.font='bold 11px Georgia';
+  ctx.fillText('YOUR HAND — click a card, then a highlighted tile',24,448);
+  hand.forEach((id,i)=>{
+    const c=CARDS[id], r=cardRect(i);
+    const lift=(selected===i?16:0)+
+      ((mouse.x>r.x&&mouse.x<r.x+r.w&&mouse.y>r.y&&mouse.y<r.y+r.h)?6:0);
+    const y=r.y-lift, affordable=c.cost<=energy;
+    ctx.save();
+    ctx.globalAlpha=affordable?1:0.45;
+    if(selected===i){ ctx.shadowColor='#7fe7ff'; ctx.shadowBlur=16; }
+    ctx.fillStyle='#17172e'; rr(r.x,y,r.w,r.h,11); ctx.fill();
+    ctx.shadowBlur=0;
+    ctx.strokeStyle=selected===i?'#7fe7ff':'rgba(201,162,77,0.75)';
+    ctx.lineWidth=selected===i?2.6:1.6; rr(r.x,y,r.w,r.h,11); ctx.stroke();
+    ctx.fillStyle=c.color; rr(r.x,y,r.w,32,11); ctx.fill(); ctx.fillRect(r.x,y+22,r.w,10);
+    ctx.fillStyle='#fff'; ctx.font='bold 12px Georgia'; ctx.textAlign='center';
+    ctx.fillText(c.name,r.x+r.w/2,y+20);
+    // cost pips
+    ctx.fillStyle='#ffd97a'; ctx.font='bold 13px Georgia'; ctx.textAlign='left';
+    ctx.fillText('◆'.repeat(c.cost)||'free',r.x+8,y+48);
+    ctx.textAlign='right'; ctx.fillStyle='#9a927c'; ctx.font='11px Georgia';
+    ctx.fillText('['+(i+1)+']',r.x+r.w-8,y+48);
+    ctx.textAlign='center'; ctx.font='34px Georgia'; ctx.fillStyle='#ffe9a8';
+    ctx.fillText(c.icon,r.x+r.w/2,y+82);
+    ctx.font='11px Georgia'; ctx.fillStyle='#cfc7ae';
+    wrapText(c.text,r.x+r.w/2,y+100,r.w-16,13);
+    ctx.restore();
+  });
+}
+function panel(title,lines,foot,color){
+  ctx.fillStyle='rgba(5,5,16,0.66)'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(13,13,34,0.97)'; rr(W/2-330,H/2-196,660,392,18); ctx.fill();
+  ctx.strokeStyle=color||'#c9a24d'; ctx.lineWidth=2.4; rr(W/2-330,H/2-196,660,392,18); ctx.stroke();
+  ctx.strokeStyle='rgba(255,255,255,0.16)'; ctx.lineWidth=1; rr(W/2-318,H/2-184,636,368,14); ctx.stroke();
+  ctx.textAlign='center'; ctx.fillStyle=color||'#ffe9a8';
+  ctx.font='bold '+(title.length>24?33:40)+'px Georgia';
+  ctx.fillText(title,W/2,H/2-124);
+  ctx.font='16px Georgia'; ctx.fillStyle='#e8e2d0';
+  lines.forEach((ln,i)=>ctx.fillText(ln,W/2,H/2-72+i*27));
+  ctx.font='bold 15px Georgia'; ctx.fillStyle='#7fe7ff';
+  ctx.fillText(foot,W/2,H/2+156);
+}
+function drawScene(t){
+  ctx.save();
+  if(shake>0) ctx.translate((Math.random()-0.5)*shake,(Math.random()-0.5)*shake);
+  drawBoard(t);
+  ctx.restore();
+  drawPanel(t);
+  drawHand(t);
+}
+function drawTitle(t){
+  if(!level){ loadLevel(0); screen='title'; bannerT=0;
+    player.x=2; player.y=4; player.rx=2; player.ry=4; selected=0; }
+  drawScene(t);
+  ctx.fillStyle='rgba(5,5,16,0.58)'; ctx.fillRect(0,0,W,H);
+  ctx.save(); ctx.translate(W/2,138);
+  ctx.beginPath(); ctx.arc(0,0,56,Math.PI/2,Math.PI*1.5); ctx.closePath();
+  ctx.fillStyle='rgba(90,68,104,0.94)'; ctx.fill();
+  ctx.beginPath(); ctx.arc(0,0,56,-Math.PI/2,Math.PI/2); ctx.closePath();
+  ctx.fillStyle='rgba(21,94,125,0.94)'; ctx.fill();
+  ctx.strokeStyle='#c9a24d'; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.arc(0,0,56,0,TAU); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0,-56); ctx.lineTo(0,56); ctx.stroke();
+  ctx.font='40px Georgia'; ctx.textAlign='center';
+  ctx.fillStyle='#ffe9a8'; ctx.fillText('●',-27,14);
+  ctx.fillStyle='#dff6ff'; ctx.fillText('◐',27,14);
+  ctx.restore();
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffe9a8'; ctx.font='bold 58px Georgia';
+  ctx.shadowColor='rgba(0,0,0,0.85)'; ctx.shadowBlur=16;
+  ctx.fillText('MIRROR THIEF',W/2,262);
+  ctx.font='bold 30px Georgia'; ctx.fillStyle='#7fe7ff';
+  ctx.fillText('— CARD HEIST —',W/2,302);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#e8e2d0'; ctx.font='italic 17px Georgia';
+  ctx.fillText('Play your hand against the Warden\'s. Guards watch your body;',W/2,342);
+  ctx.fillText('cameras watch your reflection. Braid the layers, steal three gems.',W/2,366);
+  ctx.font='14.5px Georgia'; ctx.fillStyle='#cfc7ae';
+  ctx.fillText('STEP · DASH · MIRROR STEP · COIN TOSS · VEIL · SECOND WIND — 3 energy a turn',W/2,404);
+  const pulse=0.65+Math.sin(t*3.4)*0.35;
+  ctx.save(); ctx.globalAlpha=pulse;
+  ctx.fillStyle='#7fe7ff'; ctx.font='bold 20px Georgia';
+  ctx.fillText('—  CLICK OR PRESS ENTER TO BEGIN THE HEIST  —',W/2,456);
+  ctx.restore();
+}
+function draw(t){
+  ctx.clearRect(0,0,W,H);
+  if(screen==='title'){ drawTitle(t); return; }
+  drawScene(t);
+  if(paused) panel('PAUSED',['The gallery holds its breath.','',
+    'Click a card, then a highlighted tile. SPACE ends the turn:',
+    'the Warden plays his leftmost card, guards patrol,',
+    'cameras turn, and vision cones check your tile.',
+    'Shadow ☾ and VEIL hide you. Three alarms end the run.'],
+    'PRESS P TO RESUME','#b9b09a');
+  else if(screen==='caught')
+    panel('CAUGHT — YOU LOSE',[caughtReason,'',
+      'Score: '+score+'    Turns: '+runTurns+'    Cards played: '+cardsPlayed,
+      'Gallery: '+level.name,'',
+      'Tip: the Warden\'s next card is face-up — plan around it.',
+      'Mirror Step before ending a turn inside a cone.'],
+      'PRESS R OR CLICK TO TRY AGAIN','#ff8896');
+  else if(screen==='clear')
+    panel('GALLERY CLEANED OUT',[level.name+' — gem secured.','',
+      'Turns: '+clearStats.turns+'    Alarms: '+clearStats.alarms+
+      '    Score: '+score,'',
+      levelIdx+1<LEVELS.length?'Next: '+LEVELS[levelIdx+1].name
+                              :'That was the last vault.'],
+      levelIdx+1<LEVELS.length?'PRESS ENTER FOR THE NEXT GALLERY'
+                              :'PRESS ENTER TO FINISH','#8ff5d2');
+  else if(screen==='win'){
+    const [r,line]=rank();
+    panel('THE PERFECT HEIST — YOU WIN',['Three gems. One thief. Zero witnesses.','',
+      'Final score: '+score+'    Turns: '+runTurns,
+      'Alarms raised: '+runAlarms+'    Cards played: '+cardsPlayed+
+      '    Restarts: '+restarts,'',
+      'RANK  '+r+'  —  '+line],
+      'PRESS ENTER TO STEAL IT ALL AGAIN','#ffe9a8');
+  }
+}
+function update(dt){
+  bannerT=Math.max(0,bannerT-dt);
+  shake=Math.max(0,shake-dt*26); flipAnim=Math.max(0,flipAnim-dt*2.4);
+  for(const p of particles){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vx*=0.92; p.vy*=0.92; p.life-=dt; }
+  particles=particles.filter(p=>p.life>0);
+  for(const f of floaters){ f.y-=24*dt; f.life-=dt; }
+  floaters=floaters.filter(f=>f.life>0);
+}
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  update(dt); draw(now/1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+/* test / screenshot hooks: stage real game states for automated checks */
+window.__cardHeist={LEVELS,CARDS,WARDEN_CARDS,loadLevel,playCard,endTurn,targetsFor,visionTiles,
+  stage(idx,x,y,wantLayer,gem){ loadLevel(idx,true); bannerT=0;
+    player.x=x;player.y=y;player.rx=x;player.ry=y;
+    if(gem) hasGem=true;
+    if(wantLayer==='mirror'&&passable(x,y,'mirror')) layer='mirror';
+    score=650; alarms=1; turn=7; cardsPlayed=19;
+    selected=hand.findIndex(id=>CARDS[id].kind==='move1'||CARDS[id].kind==='move2'); },
+  stageEnd(kind){ if(kind==='win'){ loadLevel(2,true); hasGem=true; score=1450;
+      runTurns=31; runAlarms=1; cardsPlayed=58; screen='win'; }
+    else { loadLevel(1,true); alarms=3; score=420; runTurns=14; cardsPlayed=27;
+      caughtReason='A camera caught your reflection. Three alarms — the doors seal shut.';
+      screen='caught'; } bannerT=0; },
+  get state(){ return {screen,layer,levelIdx,hasGem,alarms,energy,turn,score,
+    hand:hand.slice(),wardenHand:wardenHand.slice(),
+    player:{x:player.x,y:player.y}}; }};
+/* ?shot=title|table|win|loss stages a scene for screenshots */
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot==='table') window.__cardHeist.stage(1,2,3,'mirror',false);
+else if(shot==='win') window.__cardHeist.stageEnd('win');
+else if(shot==='loss') window.__cardHeist.stageEnd('loss');
+</script>
+</body>
+</html>
